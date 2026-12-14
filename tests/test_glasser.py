@@ -121,6 +121,52 @@ def test_glasser_passthrough_reads_no_data_as_nothing_found(monkeypatch):
         glasser.rest("backlinks/anchors/live", {})
 
 
+def test_an_offloaded_response_file_is_fetched_without_the_key_and_its_sha256_checked(monkeypatch):
+    import hashlib
+    monkeypatch.setenv("GLASSER_API_KEY", "gl_secret")
+    monkeypatch.setattr(glasser, "POLL_SECONDS", 0)
+    payload = task_output([{"total_count": 1000, "items": [{"url_from": "https://a.example/x"}]}])
+    raw = json.dumps(payload).encode()
+    digest = hashlib.sha256(raw).hexdigest()
+    signed_url = "https://storage.googleapis.com/glasser-response-files-prod/run_big.json?X-Goog-Signature=sig_secret"
+    offloaded = dict(run_of("COMPLETED", None, charge="0.06"), response_file={
+        "body_field": "output", "state": "available", "download_url": signed_url,
+        "bytes": len(raw), "sha256": digest, "content_type": "application/json",
+    })
+    file_reqs = []
+    tries = iter([urllib.error.URLError("transient reset"), io.BytesIO(raw)])
+
+    def open_file(req, timeout):
+        file_reqs.append(req)
+        ans = next(tries)
+        if isinstance(ans, Exception):
+            raise ans
+        return ans
+
+    monkeypatch.setattr(glasser, "_request", lambda url, body=None, request_id="": offloaded)
+    monkeypatch.setattr(glasser._FILE_OPENER, "open", open_file)
+    got, cost = glasser.rest("backlinks/backlinks/live", {"target": "stripe.com", "limit": 1000})
+    assert got["total_count"] == 1000 and cost == 60000
+    assert len(file_reqs) == 2 and all(not r.has_header("Authorization") for r in file_reqs)
+
+    bad_hash = dict(offloaded, response_file=dict(offloaded["response_file"], sha256="0" * 64))
+    monkeypatch.setattr(glasser, "_request", lambda url, body=None, request_id="": bad_hash)
+    monkeypatch.setattr(glasser._FILE_OPENER, "open", lambda req, timeout: io.BytesIO(raw))
+    with pytest.raises(glasser.GlasserError, match="sha256 mismatch"):
+        glasser.rest("backlinks/backlinks/live", {"target": "stripe.com"})
+
+    monkeypatch.setattr(glasser, "_request", lambda url, body=None, request_id="": offloaded)
+    monkeypatch.setattr(glasser._FILE_OPENER, "open", refusing(403, {}))
+    with pytest.raises(glasser.GlasserError) as exc:
+        glasser.rest("backlinks/backlinks/live", {"target": "stripe.com"})
+    assert "response_file HTTP 403" in str(exc.value) and "sig_secret" not in str(exc.value) and "gl_secret" not in str(exc.value)
+
+    non_https = dict(offloaded, response_file=dict(offloaded["response_file"], download_url="http://storage.googleapis.com/x"))
+    monkeypatch.setattr(glasser, "_request", lambda url, body=None, request_id="": non_https)
+    with pytest.raises(glasser.GlasserError, match="no https download_url"):
+        glasser.rest("backlinks/backlinks/live", {"target": "stripe.com"})
+
+
 def test_the_site_search_stand_in_asks_aisa_never_glasser(monkeypatch):
     def down(path, **params):
         raise vet.goanyapi.GoAnyError("HTTP 502")
