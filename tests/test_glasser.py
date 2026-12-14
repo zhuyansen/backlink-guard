@@ -123,6 +123,7 @@ def test_glasser_passthrough_reads_no_data_as_nothing_found(monkeypatch):
 
 def test_an_offloaded_response_file_is_fetched_without_the_key_and_its_sha256_checked(monkeypatch):
     import hashlib
+    import http.client
     monkeypatch.setenv("GLASSER_API_KEY", "gl_secret")
     monkeypatch.setattr(glasser, "POLL_SECONDS", 0)
     payload = task_output([{"total_count": 1000, "items": [{"url_from": "https://a.example/x"}]}])
@@ -134,7 +135,7 @@ def test_an_offloaded_response_file_is_fetched_without_the_key_and_its_sha256_ch
         "bytes": len(raw), "sha256": digest, "content_type": "application/json",
     })
     file_reqs = []
-    tries = iter([urllib.error.URLError("transient reset"), io.BytesIO(raw)])
+    tries = iter([urllib.error.URLError("transient reset"), http.client.IncompleteRead(b"{", 10), io.BytesIO(raw)])
 
     def open_file(req, timeout):
         file_reqs.append(req)
@@ -147,7 +148,7 @@ def test_an_offloaded_response_file_is_fetched_without_the_key_and_its_sha256_ch
     monkeypatch.setattr(glasser._FILE_OPENER, "open", open_file)
     got, cost = glasser.rest("backlinks/backlinks/live", {"target": "stripe.com", "limit": 1000})
     assert got["total_count"] == 1000 and cost == 60000
-    assert len(file_reqs) == 2 and all(not r.has_header("Authorization") for r in file_reqs)
+    assert len(file_reqs) == 3 and all(not r.has_header("Authorization") for r in file_reqs)
 
     bad_hash = dict(offloaded, response_file=dict(offloaded["response_file"], sha256="0" * 64))
     monkeypatch.setattr(glasser, "_request", lambda url, body=None, request_id="": bad_hash)
